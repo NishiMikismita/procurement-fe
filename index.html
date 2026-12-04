@@ -328,7 +328,11 @@ const quarterOf = (d) => "Q" + (Math.floor((+d.slice(5, 7) - 1) / 3) + 1);
 /* ============================== Purchase orders: load and normalise ==============================
    Source: GET /api/purchase-orders/csv, the original D365 report. Each row is one PO line.
    Columns ending in 3 (or 2) repeat the PO header on every line; columns ending in 7 hold the line itself. */
-const PO_REQUIRED = ["Textbox148", "PURCHID3", "MAINCREATEDDATE3", "LINEAMOUNTPO7", "StatusName3"];
+// Accept both the old D365 export headings and the yearly spreadsheet layout.
+const PO_REQUIRED = [
+  ["Textbox148", "PURCHID3", "MAINCREATEDDATE3", "LINEAMOUNTPO7", "StatusName3"],
+  ["Entity", "PO number", "Date Created", "Line #", "Amount in PO", "Status"]
+];
 function num(v) {
   if (v == null) return null;
   if (typeof v === "number") return Number.isFinite(v) ? v : null;
@@ -338,6 +342,10 @@ function num(v) {
   if (neg) t = t.slice(1, -1);
   const n = Number(t);
   return Number.isFinite(n) ? (neg ? -n : n) : null;
+}
+function firstNum(...values) {
+  for (const v of values) { const n = num(v); if (n != null) return n; }
+  return null;
 }
 function stageOf(status, appr) {
   if (/cancel/i.test(status)) return "Cancelled";
@@ -351,18 +359,25 @@ function stageOf(status, appr) {
 }
 function normaliseLine(r) {
   const t = (k) => String(r[k] ?? "").trim();
-  const cc = t("Textbox148"), status = t("StatusName7") || t("StatusName3"), appr = t("DOCSTATENAME3") || t("DOCSTATENAME2");
+  const newLayout = "PO number" in r;
+  const cc = t("Textbox148") || t("Entity"), status = t("StatusName7") || t("StatusName3") || t("Status"), appr = t("DOCSTATENAME3") || t("DOCSTATENAME2") || t("Approval Status");
   // Dates are read from the raw cell, so an uploaded Excel file's date cells work as well as the report's text dates.
   const dt = (...keys) => { for (const k of keys) { const v = parseAnyDate(r[k]); if (v) return v; } return null; };
-  const icc = t("PURCHPROJID7") || t("PURCHPROJID3"), date = dt("MAINCREATEDDATE3"), lastInv = dt("LASTINVOICEDATE7");
+  const icc = t("PURCHPROJID7") || t("PURCHPROJID3") || t("Project ID"), date = dt("MAINCREATEDDATE3") || dt("Date Created"), lastInv = dt("LASTINVOICEDATE7") || dt("Last Invoice Date.1") || dt("Last Invoice Date");
+  const line = newLayout ? num(r["Line #"]) : num(r.REQUESTOR9);
+  const headerOnly = newLayout && line == null;
+  const poHeaderVendor = newLayout ? String(r._POHeader && r._POHeader.Description || "").trim() : "";
   const o = {
-    po: t("PURCHID3"), line: num(r.REQUESTOR9), pr: t("purchreqid6") || t("purchreqid2"), cc, country: COUNTRIES[cc],
-    date, reqDel: dt("MAINDELIVERYDATE7", "MAINDELIVERYDATE3"), lastPO: dt("LASTPODATE2"), lastPack: dt("LASTPACKSLIP3"), lastInv,
-    desc: t("VENDID7"), vendor: t("VENDID3"), cat: t("Textbox346") || t("Textbox63"), catCode: t("Textbox345") || t("Textbox52"), dim: t("BUYER7"),
-    icc, project: icc.split(".")[0], qty: num(r.Textbox347), invQty: num(r.Textbox351), unit: t("Textbox348"), price: num(r.Textbox349),
-    cur: t("CURRMAIN7") || t("CURRMAIN3"), amtPO: num(r.LINEAMOUNTPO7), amtInv: num(r.LINEAMOUNTINVOICE7), usdInv: num(r.LINEAMOUNTMST7), poTotal: num(r.LINEAMOUNTPO3),
-    status, appr, stage: stageOf(status, appr), buyerCode: t("BUYER3"), buyer: t("ORDERERNAME3") || t("ORDERERNAME2") || t("BUYER3") || "Not set",
-    requester: t("REQUESTOR8") || t("REQUESTOR3"), asset: t("ASSETID7"), capex: t("CAPEXCODE7")
+    po: t("PURCHID3") || t("PO number"), line, pr: t("purchreqid6") || t("purchreqid2") || t("PurchReqID"), cc, country: COUNTRIES[cc],
+    date, reqDel: dt("MAINDELIVERYDATE7", "MAINDELIVERYDATE3") || dt("Requested Delivery Date"), lastPO: dt("LASTPODATE2") || dt("Last PO Date"), lastPack: dt("LASTPACKSLIP3") || dt("Last Delivery Date"), lastInv,
+    desc: newLayout ? (headerOnly ? "" : t("Description")) : t("VENDID7"),
+    vendor: newLayout ? poHeaderVendor : t("VENDID3"),
+    cat: t("Textbox346") || t("Textbox63") || t("Category name"), catCode: t("Textbox345") || t("Textbox52") || t("Category"), dim: t("BUYER7"),
+    icc,     project: icc.split(".")[0], qty: firstNum(r.Textbox347, r["Purch Qty"]), invQty: firstNum(r.Textbox351, r.Delivered), unit: t("Textbox348") || t("Unit"), price: firstNum(r.Textbox349, r["Purch Price"]),
+    cur: t("CURRMAIN7") || t("CURRMAIN3") || t("Currency"), amtPO: firstNum(r.LINEAMOUNTPO7, r["Amount in PO"]), amtInv: firstNum(r.LINEAMOUNTINVOICE7, r["Amount Invoice"]), usdInv: firstNum(r.LINEAMOUNTMST7, r["Amount in USD"]),
+    poTotal: firstNum(r.LINEAMOUNTPO3, r._POHeader && r._POHeader["Amount in PO"], r["Amount in PO"]),
+    status, appr, stage: stageOf(status, appr), buyerCode: t("BUYER3") || t("Buyer"), buyer: t("ORDERERNAME3") || t("ORDERERNAME2") || t("BUYER3") || t("Buyer") || t("Name") || t("Orderer") || "Not set",
+    requester: t("REQUESTOR8") || t("REQUESTOR3") || t("Name"), asset: t("ASSETID7") || t("Asset ID"), capex: t("CAPEXCODE7") || t("CAPEX Code")
   };
   o.cycle = date && lastInv ? Math.max(0, diffDays(date, lastInv)) : null; // days from PO creation to last invoice
   return o;
@@ -370,13 +385,47 @@ function normaliseLine(r) {
 function ingestPO(csvText) {
   const parsed = Papa.parse(csvText.replace(/^﻿/, ""), { header: true, skipEmptyLines: true });
   const fields = parsed.meta.fields || [];
-  const missing = PO_REQUIRED.filter((f) => !fields.includes(f));
-  if (missing.length) throw new Error("The purchase orders report layout changed: column " + missing.join(", ") + " is missing.");
+  const supported = PO_REQUIRED.some((group) => group.every((f) => fields.includes(f)));
+  if (!supported) throw new Error("The purchase orders report layout changed: the expected PO, date, amount and status columns were not found.");
   ingestPOData(parsed.data, csvText);
 }
 /** Takes report rows as objects keyed by the report's column names (from the API's CSV or an uploaded file). */
 function ingestPOData(data, csvText) {
-  const rows = data.filter((r) => COUNTRIES[String(r.Textbox148 ?? "").trim()]).map(normaliseLine).filter((r) => r.po);
+  const newLayout = data.some((r) => "PO number" in r);
+  let sourceRows = data;
+  if (newLayout) {
+    const poHeader = new Map();
+    data.forEach((r) => {
+      const po = String(r["PO number"] ?? "").trim();
+      if (!po) return;
+      const line = num(r["Line #"]);
+      if (line == null) {
+        const previous = poHeader.get(po) || {};
+        poHeader.set(po, Object.assign({}, previous, r));
+      }
+    });
+    sourceRows = data
+      .filter((r) => num(r["Line #"]) != null)
+      .map((r) => {
+        const po = String(r["PO number"] ?? "").trim();
+        const header = poHeader.get(po) || {};
+        const line = {};
+        Object.entries(header).forEach(([k, v]) => { line[k] = v; });
+        Object.entries(r).forEach(([k, v]) => { if (String(v ?? "").trim() !== "") line[k] = v; });
+        line._POHeader = header;
+        return line;
+      });
+  }
+  const rows = sourceRows.filter((r) => COUNTRIES[String(r.Textbox148 ?? r.Entity ?? "").trim()]).map(normaliseLine).filter((r) => r.po);
+  if (newLayout) {
+    const vendorByPo = new Map();
+    data.forEach((r) => {
+      const po = String(r["PO number"] ?? "").trim();
+      const vendor = String(r.Description ?? "").trim();
+      if (po && num(r["Line #"]) == null && vendor && !vendorByPo.has(po)) vendorByPo.set(po, vendor);
+    });
+    rows.forEach((r) => { if (!r.vendor) r.vendor = vendorByPo.get(r.po) || ""; });
+  }
   const byCur = {};
   rows.forEach((r) => { if (r.amtInv > 0 && r.usdInv > 0) (byCur[r.cur] = byCur[r.cur] || []).push(r.amtInv / r.usdInv); });
   dataRates = {};
@@ -430,15 +479,15 @@ const PR_OPTIONAL = new Set(["CTUR"]);
 function mapPR(r, country) {
   const t = (k) => String(r[k] ?? "").trim();
   return {
-    id: t("textbox37"), country, created: parseAnyDate(r.textbox36), submitted: parseAnyDate(r.Textbox16),
-    requester: t("textbox26"), status: t("docstatus") || "Not set", po: t("Textbox760"), poDate: parseAnyDate(r.textbox40),
-    poStatus: t("textbox38"), just: t("BUSJUS"), desc: t("textbox39"), program: t("ordererpogram"), days: num(r.Textbox21)
+    id: t("textbox37") || t("PR number"), country, created: parseAnyDate(r.textbox36) || parseAnyDate(r["Date Created"]), submitted: parseAnyDate(r.Textbox16) || parseAnyDate(r["Date submitted"]),
+    requester: t("textbox26") || t("Requestor"), status: t("docstatus") || t("Requisition Status") || "Not set", po: t("Textbox760") || t("Purchase Order"), poDate: parseAnyDate(r.textbox40) || parseAnyDate(r["PO CreatedDate"]),
+    poStatus: t("textbox38") || t("Status"), just: t("BUSJUS"), desc: t("textbox39") || t("Description") || t("polm LINEDESCRIPTION"), program: t("ordererpogram") || t("PROGRAM"), days: num(r.Textbox21) || num(r["#Day s PR to PO"])
   };
 }
 /** Removes repeats, links each requisition to its purchase order and works out open, age and lead. */
 function finishPR(list) {
   const seen = new Set();
-  PR = list.filter((r) => { const k = r.id + "|" + r.po; if (seen.has(k)) return false; seen.add(k); return true; });
+  PR = list.filter((r) => { if (!r.id || seen.has(r.id)) return false; seen.add(r.id); return true; });
   const poByPr = new Map();
   PO.forEach((r) => { if (r.pr && r.date && (!poByPr.has(r.pr) || r.date < poByPr.get(r.pr).date)) poByPr.set(r.pr, r); });
   PR.forEach((r) => {
@@ -474,13 +523,17 @@ async function loadPR() {
    Settings chooses the data source. "Read from API" is the live path above. "Manual upload"
    reads the same two D365 reports from files the user exported (CSV or Excel); nothing is
    sent anywhere and no sign-in is needed. Uploaded files live in this tab's memory only. */
-const PR_REQUIRED = ["textbox37"];
+const PR_REQUIRED = [["textbox37"], ["PR number"]];
 // Column names the dashboard reads. An uploaded heading that differs only in letter case is matched to these.
 const KNOWN_COLS = ["Textbox148", "StatusName7", "StatusName3", "DOCSTATENAME3", "DOCSTATENAME2", "PURCHPROJID7", "PURCHPROJID3", "MAINCREATEDDATE3", "LASTINVOICEDATE7",
   "PURCHID3", "REQUESTOR9", "purchreqid6", "purchreqid2", "MAINDELIVERYDATE7", "MAINDELIVERYDATE3", "LASTPODATE2", "LASTPACKSLIP3", "VENDID7", "VENDID3", "Textbox346", "Textbox63",
   "Textbox345", "Textbox52", "BUYER7", "Textbox347", "Textbox351", "Textbox348", "Textbox349", "CURRMAIN7", "CURRMAIN3", "LINEAMOUNTPO7", "LINEAMOUNTINVOICE7", "LINEAMOUNTMST7",
   "LINEAMOUNTPO3", "BUYER3", "ORDERERNAME3", "ORDERERNAME2", "REQUESTOR8", "REQUESTOR3", "ASSETID7", "CAPEXCODE7",
-  "textbox37", "textbox36", "Textbox16", "textbox26", "docstatus", "Textbox760", "textbox40", "textbox38", "BUSJUS", "textbox39", "ordererpogram", "Textbox21", "Textbox28", "Country"];
+  "textbox37", "textbox36", "Textbox16", "textbox26", "docstatus", "Textbox760", "textbox40", "textbox38", "BUSJUS", "textbox39", "ordererpogram", "Textbox21", "Textbox28", "Country",
+  "Entity", "PO number", "Date Created", "Line #", "Amount in PO", "Status", "PR number", "Date submitted", "Requestor", "Requisition Status", "Purchase Order", "PO CreatedDate",
+  "Approval Status", "Name", "Description", "PurchReqID", "Purch Req ID", "CAPEX Code", "Asset ID", "Project ID", "Category", "Category name", "Purch Qty", "Unit", "Purch Price", "Currency",
+  "Amount Invoice", "Amount in USD", "Requested Delivery Date", "Submitted Date", "Last PO Date", "Last Delivery Date", "Last Invoice Date", "Last Invoice Date.1",
+  "Ordered Qty", "Delivered", "Delivery Rem", "Invoice Rem", "VOUCHER"];
 const CANON = new Map(KNOWN_COLS.map((c) => [c.toLowerCase(), c]));
 const manual = { po: null, pr: [] }; // po: { name, rows, csv }   pr: [{ name, rows, count, country }]
 const manualMsg = { po: "", pr: "" };  // last upload problem per report, shown in Settings
@@ -492,10 +545,28 @@ function decodeText(buf) {
 }
 /** Finds the heading row (it need not be the first row) and returns the rows below it as objects. */
 function tableFromGrid(grid, required) {
-  const want = required.map((c) => c.toLowerCase());
-  const at = grid.slice(0, 50).findIndex((row) => { const h = row.map((c) => String(c ?? "").trim().toLowerCase()); return want.every((w) => h.includes(w)); });
+  const alternatives = required.length && Array.isArray(required[0]) ? required : [required];
+  const at = grid.slice(0, 50).findIndex((row) => {
+    const h = row.map((c) => String(c ?? "").trim().toLowerCase());
+    return alternatives.some((want) => want.map((c) => c.toLowerCase()).every((w) => h.includes(w)));
+  });
   if (at < 0) return null;
-  const head = grid[at].map((c) => { const s = String(c ?? "").trim(); return CANON.get(s.toLowerCase()) || s; });
+  const headingAliases = new Map([
+    ["requestor line num", "Requestor Line Num"], ["requested delivery date", "Requested Delivery Date"],
+    ["submitted date", "Submitted Date"], ["last po date", "Last PO Date"],
+    ["last delivery date", "Last Delivery Date"], ["last invoice date", "Last Invoice Date"]
+  ]);
+  const head = [];
+  const duplicateCount = new Map();
+  grid[at].forEach((c) => {
+    const raw = String(c ?? "").replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+    let canonical = CANON.get(raw.toLowerCase()) || headingAliases.get(raw.toLowerCase()) || raw;
+    const key = canonical.toLowerCase();
+    const seen = duplicateCount.get(key) || 0;
+    if (seen) canonical = canonical + "." + seen;
+    duplicateCount.set(key, seen + 1);
+    head.push(canonical);
+  });
   const rows = grid.slice(at + 1).filter((row) => row.some((c) => String(c ?? "").trim() !== "")).map((row) => {
     const o = {};
     head.forEach((h, i) => { if (h && !(h in o)) o[h] = row[i] ?? ""; }); // a repeated heading keeps its first column
@@ -532,7 +603,7 @@ function applyManual() {
     const byPr = new Map(), byPo = new Map();
     PO.forEach((r) => { if (!r.country) return; if (r.pr && !byPr.has(r.pr)) byPr.set(r.pr, r.country); if (!byPo.has(r.po)) byPo.set(r.po, r.country); });
     finishPR(manual.pr.flatMap((f) => f.rows.map((r) => {
-      const o = mapPR(r, f.country === "auto" ? countryName(r.Textbox28) || countryName(r.Country) : f.country);
+      const o = mapPR(r, f.country === "auto" ? countryName(r.Entity) || countryName(r.Textbox28) || countryName(r.Country) : f.country);
       if (!o.country) o.country = byPr.get(o.id) || byPo.get(o.po) || "Not set";
       return o;
     })).filter((o) => o.id));
@@ -543,7 +614,7 @@ async function pickPO(file) {
   manualMsg.po = "";
   try {
     const t = await readDataFile(file, PO_REQUIRED, "purchase orders");
-    if (!t.rows.some((r) => COUNTRIES[String(r.Textbox148 ?? "").trim()] && String(r.PURCHID3 ?? "").trim())) throw new Error(`${file.name} has no purchase order lines for ${Object.values(COUNTRIES).join(", ")}.`);
+    if (!t.rows.some((r) => COUNTRIES[String(r.Textbox148 ?? r.Entity ?? "").trim()] && String(r.PURCHID3 ?? r["PO number"] ?? "").trim())) throw new Error(`${file.name} has no purchase order lines for ${Object.values(COUNTRIES).join(", ")}.`);
     manual.po = { name: file.name, rows: t.rows, csv: t.csv };
   } catch (e) { manualMsg.po = e.message; }
   applyManual(); drawSettings();
@@ -553,7 +624,7 @@ async function pickPR(files) {
   for (const file of files) {
     try {
       const t = await readDataFile(file, PR_REQUIRED, "purchase requisitions");
-      const count = t.rows.filter((r) => String(r.textbox37 ?? "").trim()).length;
+      const count = t.rows.filter((r) => String(r.textbox37 ?? r["PR number"] ?? "").trim()).length;
       if (!count) throw new Error(`${file.name} has no requisition rows.`);
       manual.pr = manual.pr.filter((f) => f.name !== file.name).concat({ name: file.name, rows: t.rows, count, country: guessCountry(file.name) }); // the same file name replaces the earlier upload
     } catch (e) { errors.push(e.message); }
