@@ -60,7 +60,16 @@ input:focus,select:focus{outline:none;border-color:var(--teal);box-shadow:0 0 0 
 .btn:disabled{opacity:.55;cursor:wait}
 .btn.small{padding:5px 9px;font-size:12px}
 .filters{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin:16px 0 0}
-.filters select{max-width:210px}
+.multi-filter{display:grid;gap:3px;min-width:145px;font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.multi-filter details{position:relative}
+.multi-filter summary{list-style:none;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:9px;padding:8px 10px;font-size:13px;font-weight:500;cursor:pointer;min-width:145px;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.multi-filter summary::-webkit-details-marker{display:none}
+.multi-filter summary::after{content:"";float:right;width:7px;height:7px;margin:2px 2px 0 8px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(45deg)}
+.multi-filter summary:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.multi-options{position:absolute;top:calc(100% + 4px);left:0;z-index:30;min-width:220px;max-height:280px;overflow:auto;padding:6px;background:#fff;border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow)}
+.multi-options label{display:flex;grid-template-columns:none;align-items:center;gap:8px;padding:7px 8px;border-radius:6px;color:var(--ink);font-size:12px;font-weight:500;text-transform:none;letter-spacing:normal;cursor:pointer}
+.multi-options label:hover{background:#f3f9fb}
+.multi-options input{margin:0;accent-color:var(--teal)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(178px,1fr));gap:12px;margin-top:16px}
 .kpi{all:unset;box-sizing:border-box;cursor:pointer;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 15px;box-shadow:var(--shadow);border-left:4px solid var(--teal);display:block}
 .kpi:hover{border-color:var(--teal)}
@@ -261,13 +270,13 @@ let PR = [];            // normalised requisitions
 let prState = "idle";   // idle | loading | ready | error
 let prError = "";
 let prRun = 0;
-let prFilters = { status: "All", program: "All" };
+let prFilters = { status: [], program: [] };
 let rawCsv = "";        // the report exactly as the API returned it
 let PLAN = store.get("plan", []);
 let planSource = store.get("planSource", "");
 let dataRates = {};     // currency -> rate derived from invoiced lines
 let tab = "overview";
-let filters = { country: "All", project: "All", category: "All", stage: "All", buyer: "All" };
+let filters = { country: [], project: [], category: [], stage: [], buyer: [] };
 let periodMode = "Quarterly";
 let periodYear = "All";
 let charts = [];
@@ -433,7 +442,7 @@ function ingestPOData(data, csvText) {
   rows.forEach((r) => { const rate = rateFor(r.cur); r.usd = r.amtPO != null && rate ? r.amtPO / rate : (r.usdInv || 0); r.inv = r.usdInv != null ? r.usdInv : (r.amtInv != null && rate ? r.amtInv / rate : 0); });
   rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.po.localeCompare(b.po) || (a.line || 0) - (b.line || 0));
   PO = rows; rawCsv = csvText;
-  filters = { country: "All", project: "All", category: "All", stage: "All", buyer: "All" };
+  filters = { country: [], project: [], category: [], stage: [], buyer: [] };
 }
 function rateFor(cur) { return dataRates[cur] || FALLBACK_RATE[cur] || (cur === "USD" ? 1 : null); }
 function rateNote() {
@@ -795,18 +804,33 @@ function kpi(label, value, note, color, detail) {
   const i = details.push(detail || null) - 1;
   return `<button class="kpi ${color || ""}" data-detail="${i}" ${detail ? "" : 'style="cursor:default"'}><span>${esc(label)}</span><b>${esc(value)}</b><small>${esc(note || "")}</small></button>`;
 }
-function selectFilter(key, label, options) {
-  return `<label>${esc(label)}<select data-filter="${key}">${["All"].concat(options).map((o) => `<option${filters[key] === o ? " selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
+let openFilter = "";
+function multiFilter(key, label, options, selection, prefix = "") {
+  const filterAttr = prefix ? "data-prfilter" : "data-filter";
+  const optionAttr = prefix ? "data-prfilter-option" : "data-filter-option";
+  const allAttr = prefix ? "data-prfilter-all" : "data-filter-all";
+  const filterId = `${prefix}:${key}`;
+  const summary = selection.length === 0 ? "All" : selection.length === 1 ? selection[0] : `${selection.length} selected`;
+  return `<div class="multi-filter"><span>${esc(label)}</span><details${openFilter === filterId ? " open" : ""}><summary aria-label="${esc(label)}: ${esc(summary)}">${esc(summary)}</summary><div class="multi-options">
+    <label><input type="checkbox" ${filterAttr}="${key}" ${allAttr}="${key}" ${selection.length === 0 ? "checked" : ""}>All</label>
+    ${options.map((o) => `<label><input type="checkbox" ${filterAttr}="${key}" ${optionAttr}="${esc(o)}" ${selection.includes(o) ? "checked" : ""}>${esc(o)}</label>`).join("")}
+  </div></details></div>`;
 }
+function selectFilter(key, label, options) { return multiFilter(key, label, options, filters[key]); }
 function filterBar(only) {
   if (!PO.length) return "";
   if (only) return only.map((k) => selectFilter(k, k === "country" ? "Country" : "Project", uniq(PO, (r) => r[k]))).join("") + `<button class="btn small" id="clearFilters">Clear filters</button>`;
-  const rowsFor = (skip) => PO.filter((r) => Object.keys(filters).every((k) => k === skip || filters[k] === "All" || r[k === "category" ? "cat" : k] === filters[k]));
-  return selectFilter("country", "Country", uniq(rowsFor("country"), (r) => r.country)) + selectFilter("project", "Project", uniq(rowsFor("project"), (r) => r.project)) +
-    selectFilter("category", "Category", uniq(rowsFor("category"), (r) => r.cat)) + selectFilter("stage", "Stage", STAGES.filter((s) => rowsFor("stage").some((r) => r.stage === s))) +
-    selectFilter("buyer", "Procurement officer", uniq(rowsFor("buyer"), (r) => r.buyer)) + `<button class="btn small" id="clearFilters">Clear filters</button>`;
+  const rowsFor = (skip) => PO.filter((r) => Object.keys(filters).every((k) => {
+    const value = r[k === "category" ? "cat" : k];
+    return k === skip || filters[k].length === 0 || filters[k].includes(value);
+  }));
+  const optionsFor = (key, rows, get) => [...new Set(uniq(rows, get).concat(filters[key]))].sort((a, b) => String(a).localeCompare(String(b)));
+  return selectFilter("country", "Country", optionsFor("country", rowsFor("country"), (r) => r.country)) + selectFilter("project", "Project", optionsFor("project", rowsFor("project"), (r) => r.project)) +
+    selectFilter("category", "Category", optionsFor("category", rowsFor("category"), (r) => r.cat)) + selectFilter("stage", "Stage", optionsFor("stage", rowsFor("stage"), (r) => r.stage)) +
+    selectFilter("buyer", "Procurement officer", optionsFor("buyer", rowsFor("buyer"), (r) => r.buyer)) + `<button class="btn small" id="clearFilters">Clear filters</button>`;
 }
-function filtered() { return PO.filter((r) => (filters.country === "All" || r.country === filters.country) && (filters.project === "All" || r.project === filters.project) && (filters.category === "All" || r.cat === filters.category) && (filters.stage === "All" || r.stage === filters.stage) && (filters.buyer === "All" || r.buyer === filters.buyer)); }
+function matchesFilter(selection, value) { return selection.length === 0 || selection.includes(value); }
+function filtered() { return PO.filter((r) => matchesFilter(filters.country, r.country) && matchesFilter(filters.project, r.project) && matchesFilter(filters.category, r.cat) && matchesFilter(filters.stage, r.stage) && matchesFilter(filters.buyer, r.buyer)); }
 const poCount = (rows) => new Set(rows.map((r) => r.po)).size;
 const isCommitted = (r) => ["PO open", "Received", "Invoiced"].includes(r.stage);
 const isPending = (r) => ["Draft", "In review", "Approved"].includes(r.stage);
@@ -934,7 +958,7 @@ function overview() {
   const credits = d.filter((r) => r.amtPO < 0), cycles = d.filter((r) => r.cycle != null).map((r) => r.cycle);
   const committedUsd = sum(committed, (r) => r.usd), invUsd = sum(d, (r) => r.inv), liveUsd = sum(live, (r) => r.usd);
   const plan = evaluatePlan(), planOver = plan.filter((p) => p.status === "Overdue"), planDue = plan.filter((p) => p.status === "Due (within buffer)");
-  const prs = PR.filter((r) => filters.country === "All" || r.country === filters.country), prOpen = prs.filter((r) => r.open), prLeads = prs.filter((r) => r.lead != null).map((r) => r.lead);
+  const prs = PR.filter((r) => matchesFilter(filters.country, r.country)), prOpen = prs.filter((r) => r.open), prLeads = prs.filter((r) => r.lead != null).map((r) => r.lead);
   const byCountry = tally(live, (r) => r.country, (r) => r.usd), byStage = STAGES.map((s) => [s, d.filter((r) => r.stage === s).length]).filter((p) => p[1]);
   const byCat = topN(tally(live, (r) => r.cat, (r) => r.usd), 8), byIcc = tally(live, (r) => r.icc, (r) => r.usd).slice(0, 10), byVendor = tally(live, (r) => r.vendor, (r) => r.usd);
   const bands = BANDS.map(([l, a, b]) => { const g = liveGroups.filter((x) => x.usd >= a && x.usd < b); return { l, n: g.length, usd: sum(g, (x) => x.usd), g }; });
@@ -1067,8 +1091,8 @@ function reqsPage() {
   if (!PO.length && prState === "idle") return needData();
   if (prState === "idle" || prState === "loading") return `<div class="loader" role="status"><div class="spinner" aria-hidden="true"></div><div>Please wait…</div></div>`;
   if (prState === "error") return `<div class="loader" role="status"><div style="max-width:560px;text-align:center">${esc(prError)}</div><button class="btn primary" id="loadPrBtn">Try again</button></div>`;
-  const base = PR.filter((r) => filters.country === "All" || r.country === filters.country);
-  const d = base.filter((r) => (prFilters.status === "All" || r.status === prFilters.status) && (prFilters.program === "All" || r.program === prFilters.program));
+  const base = PR.filter((r) => matchesFilter(filters.country, r.country));
+  const d = base.filter((r) => matchesFilter(prFilters.status, r.status) && matchesFilter(prFilters.program, r.program));
   const open = d.filter((r) => r.open), delayed = open.filter((r) => r.age > cfg.buffer), withLead = d.filter((r) => r.lead != null), leads = withLead.map((r) => r.lead);
   const prDetail = (title, rows) => ({ title, rows, cols: PR_COLS, file: fileName(title) });
   const byStatus = tally(d, (r) => r.status), statusColor = (s) => /closed/i.test(s) ? "#6fbf3a" : /review/i.test(s) ? "#f59b22" : /reject/i.test(s) ? "#e5484d" : /approved/i.test(s) ? "#5b6fd6" : /cancel/i.test(s) ? "#8a9bab" : "#b9c6d0";
@@ -1076,7 +1100,7 @@ function reqsPage() {
   const cs = uniq(d, (r) => r.country), sts = byStatus.map((p) => p[0]), months = uniq(d.filter((r) => r.created), (r) => r.created.slice(0, 7));
   const leadBy = cs.map((c) => [c, Math.round(median(withLead.filter((r) => r.country === c).map((r) => r.lead)) ?? 0)]);
   const byProgram = tally(d, (r) => r.program).slice(0, 10), byJust = tally(d, (r) => r.just), byReq = tally(d, (r) => r.requester).slice(0, 10);
-  const sel = (key, label, opts) => `<label style="display:grid;gap:3px;font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">${label}<select data-prfilter="${key}">${["All"].concat(opts).map((o) => `<option${prFilters[key] === o ? " selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
+  const sel = (key, label, opts) => multiFilter(key, label, opts, prFilters[key], "pr");
   return `<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">${sel("status", "Requisition status", uniq(base, (r) => r.status))}${sel("program", "Program", uniq(base, (r) => r.program))}</div>
   <div class="kpis">
     ${kpi("Requisitions", fmtInt(d.length), "Created in the selected dates", "", prDetail("All requisitions", d))}
@@ -1113,7 +1137,7 @@ function planPage() {
      <p>The dashboard then shows the expected date for each stage: Project granted → TOR → Tender float → Vendor onboard → PO issue.</p>
      <p>A stage turns <span class="pill orange">orange</span> on its planned date and <span class="pill red">red</span> ${cfg.buffer} days later if it is still not done.</p>`), "wide")}</div>`;
   const all = evaluatePlan();
-  const d = all.filter((p) => (filters.country === "All" || p.country === filters.country) && (filters.project === "All" || p.icc.split(".")[0] === filters.project || p.project === filters.project));
+  const d = all.filter((p) => matchesFilter(filters.country, p.country) && (matchesFilter(filters.project, p.icc.split(".")[0]) || matchesFilter(filters.project, p.project)));
   const by = (s) => d.filter((p) => p.status === s);
   const statuses = Object.keys(PLAN_COLOR), pairs = statuses.map((s) => [s, by(s).length]).filter((p) => p[1]);
   const stageNames = PLAN_STAGES.slice(1).map((s) => s[1]);
@@ -1243,7 +1267,7 @@ document.addEventListener("click", (e) => {
   if (el.dataset.trow) { const [id, i] = el.dataset.trow.split(":"), t = tables[id]; if (t.onRow) t.onRow(t.visible[+i]); return; }
   if (el.dataset.texport) { const t = tables[el.dataset.texport]; return exportCsv(t.file, tableRows(t), t.cols); }
   if (el.dataset.period) { periodMode = el.dataset.period; return render(); }
-  if (el.id === "clearFilters") { Object.keys(filters).forEach((k) => (filters[k] = "All")); return render(); }
+  if (el.id === "clearFilters") { Object.keys(filters).forEach((k) => (filters[k] = [])); Object.keys(prFilters).forEach((k) => (prFilters[k] = [])); return render(); }
   if (el.id === "loadPrBtn") return loadPR();
   if (el.id === "retryBtn") return loadFromApi();
   if (el.id === "rawCsvBtn") return downloadBlob("purchase-orders-original-report.csv", new Blob([rawCsv], { type: "text/csv;charset=utf-8" }));
@@ -1254,10 +1278,24 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.dataset && e.target.dataset.trow) e.target.click(); });
 document.addEventListener("change", (e) => {
-  if (e.target.dataset.filter) { filters[e.target.dataset.filter] = e.target.value; Object.values(tables).forEach((t) => (t.page = 1)); render(); }
+  if (e.target.dataset.filter !== undefined) {
+    const key = e.target.dataset.filter;
+    const values = filters[key];
+    filters[key] = e.target.dataset.filterAll !== undefined ? [] : e.target.checked ? [...new Set(values.concat(e.target.dataset.filterOption))] : values.filter((v) => v !== e.target.dataset.filterOption);
+    openFilter = `:${key}`;
+    Object.values(tables).forEach((t) => (t.page = 1));
+    render();
+  }
   if (e.target.id === "periodYear") { periodYear = e.target.value; render(); }
   if (e.target.dataset.prcountry !== undefined) { const f = manual.pr[+e.target.dataset.prcountry]; if (f) { f.country = e.target.value; applyManual(); } }
-  if (e.target.dataset.prfilter) { prFilters[e.target.dataset.prfilter] = e.target.value; if (tables.reqs) tables.reqs.page = 1; render(); }
+  if (e.target.dataset.prfilter !== undefined) {
+    const key = e.target.dataset.prfilter;
+    const values = prFilters[key];
+    prFilters[key] = e.target.dataset.prfilterAll !== undefined ? [] : e.target.checked ? [...new Set(values.concat(e.target.dataset.prfilterOption))] : values.filter((v) => v !== e.target.dataset.prfilterOption);
+    openFilter = `pr:${key}`;
+    if (tables.reqs) tables.reqs.page = 1;
+    render();
+  }
 });
 document.addEventListener("input", (e) => { const id = e.target.dataset.tsearch; if (id) { tables[id].q = e.target.value; tables[id].page = 1; drawTable(id); } });
 $("loadBtn").onclick = loadFromApi;
