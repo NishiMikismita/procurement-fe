@@ -77,6 +77,14 @@ input:focus,select:focus{outline:none;border-color:var(--teal);box-shadow:0 0 0 
 .kpi span{display:block;color:var(--muted);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em}
 .kpi b{display:block;font-size:25px;color:var(--navy);margin:5px 0 2px;letter-spacing:-.02em}
 .kpi small{color:var(--muted);font-size:11.5px}
+.delivery-cutoff-card{display:grid;align-content:start;gap:8px;min-width:0;padding:14px 15px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--cyan);border-radius:14px;box-shadow:var(--shadow)}
+.delivery-cutoff-card label{display:grid;gap:4px;color:var(--muted);font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em}
+.delivery-cutoff-card input{width:100%;padding:7px 9px}
+.delivery-cutoff-result{all:unset;box-sizing:border-box;display:block;width:100%;cursor:pointer;text-align:left}
+.delivery-cutoff-result:focus-visible{outline:2px solid var(--teal);outline-offset:3px}
+.delivery-cutoff-result span{display:block;color:var(--muted);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em}
+.delivery-cutoff-result b{display:block;margin:5px 0 2px;color:var(--navy);font-size:25px;letter-spacing:-.02em}
+.delivery-cutoff-result small{color:var(--muted);font-size:11.5px}
 .kpi.orange{border-left-color:var(--orange)}.kpi.red{border-left-color:var(--red)}.kpi.green{border-left-color:var(--green)}.kpi.navy{border-left-color:var(--navy)}
 .kpi.red b{color:#c2333a}.kpi.orange b{color:#b76a05}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-top:14px}
@@ -279,6 +287,7 @@ let tab = "overview";
 let filters = { country: [], project: [], category: [], stage: [], buyer: [] };
 let periodMode = "Quarterly";
 let periodYear = "All";
+let deliveryCutoffDate = "";
 let charts = [];
 let pendingCharts = [];
 let tables = {};        // table id -> { rows, cols, sort, dir, page, q, onRow }
@@ -935,6 +944,15 @@ function openPO(poNo) {
 const fileName = (title) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-") + ".csv";
 const poDetail = (title, rows, note) => ({ title, rows, cols: PO_COLS, note, onRow: (r) => openPO(r.po), file: fileName(title) });
 const poHeadDetail = (title, groups, note) => ({ title, rows: groups, cols: PO_HEAD_COLS, note, onRow: (g) => openPO(g.po), file: fileName(title) });
+function deliveryAfterCard(rows) {
+  const cutoff = deliveryCutoffDate || TODAY;
+  const qualifyingPOs = new Set(rows.filter((r) => r.reqDel && r.reqDel > cutoff).map((r) => r.po));
+  const groups = poGroups(rows).filter((g) => qualifyingPOs.has(g.po));
+  const detail = poHeadDetail(`Purchase orders with requested delivery after ${showDate(cutoff)}`, groups);
+  const detailIndex = details.push(detail) - 1;
+  return `<div class="delivery-cutoff-card"><label>Requested delivery after<input type="date" data-delivery-cutoff value="${esc(cutoff)}" aria-label="Requested delivery date cutoff"></label>
+    <button class="delivery-cutoff-result" data-detail="${detailIndex}" aria-label="Show ${fmtInt(groups.length)} purchase orders with requested delivery after ${esc(showDate(cutoff))}"><span>Purchase orders</span><b>${fmtInt(groups.length)}</b><small>Click to view matching POs</small></button></div>`;
+}
 
 /* ============================== Pages ============================== */
 function needData() {
@@ -992,6 +1010,7 @@ function overview() {
     ${kpi("Not yet invoiced", money(sum(notInv, (r) => r.usd)), `${fmtInt(notInv.length)} confirmed lines open or received`, "", poDetail("Confirmed lines not yet invoiced", notInv))}
     ${kpi("Awaiting approval", fmtInt(pend.length), "Lines in draft, review, approved", "orange", poDetail("PO lines awaiting approval", pend))}
     ${kpi("Past delivery date", fmtInt(late.length), money(sum(late, (r) => r.usd)) + " on open lines", "red", poDetail("Open PO lines past requested delivery", late))}
+    ${deliveryAfterCard(d)}
     ${kpi("PO → invoice", cycles.length ? Math.round(median(cycles)) + " days" : "–", `Median over ${fmtInt(cycles.length)} invoiced lines`, "navy")}
     ${kpi("Open requisitions", prState === "ready" ? fmtInt(prOpen.length) : prState === "loading" ? "…" : "–", prState === "ready" ? `${fmtInt(prOpen.filter((r) => r.age > cfg.buffer).length)} open over ${cfg.buffer} days` : prState === "loading" ? "Loading requisitions" : "Not loaded", "orange")}
     ${kpi("PR → PO", prLeads.length ? Math.round(median(prLeads)) + " days" : prState === "loading" ? "…" : "–", prLeads.length ? `Median over ${fmtInt(prLeads.length)} requisitions` : "Requisition to purchase order", "navy")}
@@ -1021,6 +1040,7 @@ function ordersPage() {
     ${kpi("Purchase orders", fmtInt(groups.length), `${fmtInt(d.length)} lines`, "", poHeadDetail("All purchase orders", groups))}
     ${kpi("Value", money(sum(d, (r) => r.usd)), "USD estimate, all stages", "navy")}
     ${kpi("Past delivery date", fmtInt(d.filter(isLate).length), "Open lines", "red", poDetail("Open PO lines past requested delivery", d.filter(isLate)))}
+    ${deliveryAfterCard(d)}
     ${kpi("Awaiting approval", fmtInt(d.filter(isPending).length), "Draft, in review, approved", "orange", poDetail("PO lines awaiting approval", d.filter(isPending)))}
     ${kpi("Fixed asset lines", fmtInt(d.filter((r) => r.asset || r.capex).length), "Lines with an asset ID or CAPEX code", "", poDetail("Fixed asset and CAPEX lines", d.filter((r) => r.asset || r.capex)))}
     ${kpi("Credit lines", fmtInt(d.filter((r) => r.amtPO < 0).length), "Negative amounts: credits or returns", "", poDetail("Credit and return lines", d.filter((r) => r.amtPO < 0)))}
@@ -1276,6 +1296,7 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.dataset && e.target.dataset.trow) e.target.click(); });
 document.addEventListener("change", (e) => {
+  if (e.target.dataset.deliveryCutoff !== undefined) { deliveryCutoffDate = e.target.value; render(); }
   if (e.target.dataset.filter !== undefined) {
     const key = e.target.dataset.filter;
     const values = filters[key];
