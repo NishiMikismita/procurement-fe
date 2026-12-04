@@ -804,14 +804,12 @@ function kpi(label, value, note, color, detail) {
   const i = details.push(detail || null) - 1;
   return `<button class="kpi ${color || ""}" data-detail="${i}" ${detail ? "" : 'style="cursor:default"'}><span>${esc(label)}</span><b>${esc(value)}</b><small>${esc(note || "")}</small></button>`;
 }
-let openFilter = "";
 function multiFilter(key, label, options, selection, prefix = "") {
   const filterAttr = prefix ? "data-prfilter" : "data-filter";
   const optionAttr = prefix ? "data-prfilter-option" : "data-filter-option";
   const allAttr = prefix ? "data-prfilter-all" : "data-filter-all";
-  const filterId = `${prefix}:${key}`;
   const summary = selection.length === 0 ? "All" : selection.length === 1 ? selection[0] : `${selection.length} selected`;
-  return `<div class="multi-filter"><span>${esc(label)}</span><details${openFilter === filterId ? " open" : ""}><summary aria-label="${esc(label)}: ${esc(summary)}">${esc(summary)}</summary><div class="multi-options">
+  return `<div class="multi-filter"><span>${esc(label)}</span><details><summary aria-label="${esc(label)}: ${esc(summary)}">${esc(summary)}</summary><div class="multi-options">
     <label><input type="checkbox" ${filterAttr}="${key}" ${allAttr}="${key}" ${selection.length === 0 ? "checked" : ""}>All</label>
     ${options.map((o) => `<label><input type="checkbox" ${filterAttr}="${key}" ${optionAttr}="${esc(o)}" ${selection.includes(o) ? "checked" : ""}>${esc(o)}</label>`).join("")}
   </div></details></div>`;
@@ -1282,7 +1280,6 @@ document.addEventListener("change", (e) => {
     const key = e.target.dataset.filter;
     const values = filters[key];
     filters[key] = e.target.dataset.filterAll !== undefined ? [] : e.target.checked ? [...new Set(values.concat(e.target.dataset.filterOption))] : values.filter((v) => v !== e.target.dataset.filterOption);
-    openFilter = `:${key}`;
     Object.values(tables).forEach((t) => (t.page = 1));
     render();
   }
@@ -1292,7 +1289,6 @@ document.addEventListener("change", (e) => {
     const key = e.target.dataset.prfilter;
     const values = prFilters[key];
     prFilters[key] = e.target.dataset.prfilterAll !== undefined ? [] : e.target.checked ? [...new Set(values.concat(e.target.dataset.prfilterOption))] : values.filter((v) => v !== e.target.dataset.prfilterOption);
-    openFilter = `pr:${key}`;
     if (tables.reqs) tables.reqs.page = 1;
     render();
   }
