@@ -237,6 +237,7 @@ dialog h2{margin:0 0 4px;color:var(--navy);font-size:19px}
 <input id="planInput" type="file" hidden accept=".xlsx,.xls,.csv">
 <input id="poInput" type="file" hidden accept=".csv,.xlsx,.xls">
 <input id="prInput" type="file" hidden multiple accept=".csv,.xlsx,.xls">
+<input id="bisaInput" type="file" hidden accept=".xlsx,.xls">
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -253,7 +254,7 @@ const PLAN_STAGES = [["granted", "Project granted"], ["tor", "TOR"], ["tender", 
 const PLAN_COLOR = { Completed: "#6fbf3a", "On track": "#9fb3c2", "Due (within buffer)": "#f59b22", Overdue: "#e5484d" };
 const TABS = [
   ["overview", "Overview", "home"], ["orders", "Purchase Orders", "list"], ["delivery", "Delivery & Invoicing", "truck"], ["reqs", "Requisitions", "doc"],
-  ["plan", "Procurement Plan", "flag"], ["projects", "Projects & ICC", "folder"], ["periods", "Yearly & Quarterly", "cal"], ["suppliers", "Suppliers & Categories", "users"]
+  ["plan", "Procurement Plan", "flag"], ["projects", "Projects & ICC", "folder"], ["periods", "Yearly & Quarterly", "cal"], ["suppliers", "Suppliers & Categories", "users"], ["bisa", "BISA", "folder"]
 ];
 const ICONS = {
   home: '<path d="M3 11l9-8 9 8M5 10v10h14V10"/>', list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
@@ -293,6 +294,8 @@ let pendingCharts = [];
 let tables = {};        // table id -> { rows, cols, sort, dir, page, q, onRow }
 let details = [];       // KPI detail payloads for the current render
 let currentDetail = null;
+let BISA_DATA = null;
+let bisaFilters = { poStatus: [], paymentSite: [], stockSite: [] };
 
 /* ============================== Helpers ============================== */
 const $ = (id) => document.getElementById(id);
@@ -553,8 +556,97 @@ const KNOWN_COLS = ["Textbox148", "StatusName7", "StatusName3", "DOCSTATENAME3",
   "Amount Invoice", "Amount in USD", "Requested Delivery Date", "Submitted Date", "Last PO Date", "Last Delivery Date", "Last Invoice Date", "Last Invoice Date.1",
   "Ordered Qty", "Delivered", "Delivery Rem", "Invoice Rem", "VOUCHER"];
 const CANON = new Map(KNOWN_COLS.map((c) => [c.toLowerCase(), c]));
-const manual = { po: null, pr: [] }; // po: { name, rows, csv }   pr: [{ name, rows, count, country }]
-const manualMsg = { po: "", pr: "" };  // last upload problem per report, shown in Settings
+const manual = { po: null, pr: [], bisa: null }; // uploaded reports stay in this browser session
+const manualMsg = { po: "", pr: "", bisa: "" };  // last upload problem per report, shown in Settings
+
+const bisaHeaderKey = (value) => String(value ?? "").replace(/[\r\n]/g, " ").toLowerCase().replace(/[^a-z0-9]/g, "");
+function bisaSheetRows(sheet, required, label) {
+  const grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
+  const headerRow = grid.slice(0, 40).findIndex((row) => {
+    const headers = row.map(bisaHeaderKey);
+    return required.every((key) => headers.includes(key));
+  });
+  if (headerRow < 0) throw new Error(`The BISA ${label} sheet is missing required columns: ${required.join(", ")}.`);
+  const headers = grid[headerRow].map(bisaHeaderKey);
+  return grid.slice(headerRow + 1).filter((row) => row.some((value) => String(value ?? "").trim() !== "")).map((row) => {
+    const record = {};
+    headers.forEach((key, index) => { if (key && !(key in record)) record[key] = row[index] ?? ""; });
+    return record;
+  });
+}
+function bisaDate(value) {
+  if (value == null || value === "") return null;
+  if (typeof value === "number") return value >= 2 ? parseAnyDate(value) : null;
+  if (value instanceof Date) return !isNaN(value) && value.getFullYear() >= 1900 ? parseAnyDate(value) : null;
+  const text = String(value).trim();
+  const monthNumber = (name) => MONTHS.findIndex((month) => month.toLowerCase() === name.slice(0, 3).toLowerCase()) + 1;
+  const validDate = (year, month, day) => {
+    year = +year; month = +month; day = +day;
+    if (year < 100) year += 2000;
+    const date = new Date(year, month - 1, day);
+    return month >= 1 && month <= 12 && day >= 1 && date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? iso(date) : null;
+  };
+  let match = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(text);
+  if (match) return validDate(match[1], match[2], match[3]);
+  match = /^([A-Za-z]{3,})\.?\s+(\d{1,2}),?\s*(\d{4})$/.exec(text);
+  if (match) return validDate(match[3], monthNumber(match[1]), match[2]);
+  match = /^(\d{1,2})\s+([A-Za-z]{3,})\.?\s+(\d{4})$/.exec(text);
+  if (match) return validDate(match[3], monthNumber(match[2]), match[1]);
+  match = /^([A-Za-z]{3,})\.?\s+(\d{1,2})[/.](\d{4})$/.exec(text);
+  if (match) return validDate(match[3], monthNumber(match[1]), match[2]);
+  match = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/.exec(text);
+  if (match) return validDate(match[3], match[2], match[1]);
+  return parseAnyDate(text);
+}
+function bisaAmount(value) {
+  const direct = num(value);
+  if (direct != null) return direct;
+  const match = String(value ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  return match ? num(match[0]) : null;
+}
+function buildBisaData(workbook) {
+  const sheet = (name) => {
+    const actual = workbook.SheetNames.find((entry) => entry.trim().toLowerCase() === name.toLowerCase());
+    if (!actual) throw new Error(`The BISA workbook must include a "${name}" sheet.`);
+    return workbook.Sheets[actual];
+  };
+  const poRows = bisaSheetRows(sheet("PO"), ["ponumber", "datecreated", "description", "status"], "PO");
+  const paymentRows = bisaSheetRows(sheet("Payment"), ["site", "item", "partyname", "paymentamt"], "Payment");
+  const stockRows = bisaSheetRows(sheet("Stock"), ["stationwarehouse", "itemdescription", "closingphysicalstock"], "Stock");
+  const pos = poRows.map((row, index) => {
+    const poAmount = bisaAmount(row.amountinpo);
+    const currency = textValue(row.currency);
+    const explicitUsd = bisaAmount(row.amountinusd);
+    return {
+      row: index + 1, po: textValue(row.ponumber), date: bisaDate(row.datecreated), line: textValue(row.linenum || row.requestorlinenum),
+      description: textValue(row.description), pr: textValue(row.purchreqid), approval: textValue(row.approvalstatus), status: textValue(row.status),
+      orderer: textValue(row.orderer), buyer: textValue(row.buyer), name: textValue(row.name), project: textValue(row.projectid),
+      category: textValue(row.categoryname || row.category), categoryCode: textValue(row.category),
+      capex: textValue(row.capexcode), asset: textValue(row.assetid), qty: bisaAmount(row.purchqty), unit: textValue(row.unit),
+      price: bisaAmount(row.purchprice), currency, amount: poAmount, amountInvoice: bisaAmount(row.amountinvoice),
+      usdMarker: textValue(row.usd), amountUsd: explicitUsd,
+      delivery: bisaDate(row.requesteddeliverydate), delivered: bisaAmount(row.delivered), deliveryRem: bisaAmount(row.deliveryrem),
+      invoiceRem: bisaAmount(row.invoicerem), submitted: bisaDate(row.submitteddate), lastPO: bisaDate(row.lastpodate),
+      lastDelivery: bisaDate(row.lastdeliverydate), lastInvoice: bisaDate(row.lastinvoicedate), voucher: textValue(row.voucher)
+    };
+  }).filter((row) => row.po);
+  const payments = paymentRows.map((row, index) => ({
+    row: index + 1, site: textValue(row.site), item: textValue(row.item), party: textValue(row.partyname), invoice: textValue(row.invoiceno),
+    invoiceDate: bisaDate(row.invoicedate), amountRaw: textValue(row.paymentamt), amount: bisaAmount(row.paymentamt), remarks: textValue(row.remarksbyprachiwithdate),
+    processing: textValue(row.adobeprocessingandapprovalsavita), finance: textValue(row.finalsharedwithfinanceteam),
+    advance: textValue(row.advance), finalPayment: textValue(row.finalpayment), amountPaidRaw: textValue(row.amountpaid), amountPaid: bisaAmount(row.amountpaid),
+    remarksFinance: textValue(row.remarksbysavitawithdate)
+  })).filter((row) => row.site || row.item || row.party || row.amount != null);
+  const stock = stockRows.map((row, index) => ({
+    row: index + 1, site: textValue(row.stationwarehouse), code: textValue(row.itemcode), item: textValue(row.itemdescription),
+    unit: textValue(row.unit), opening: bisaAmount(row.openingstock), receipts: bisaAmount(row.receipts),
+    issues: bisaAmount(row.issuesconsumption), closing: bisaAmount(row.closingphysicalstock),
+    expiry: bisaDate(row.expirydateifapplicable), status: textValue(row.stockstatus)
+  })).filter((row) => row.site || row.item || row.closing != null);
+  if (!pos.length && !payments.length && !stock.length) throw new Error("The BISA workbook contains no usable PO, Payment, or Stock rows.");
+  return { pos, payments, stock };
+}
+function textValue(value) { return String(value ?? "").replace(/\s+/g, " ").trim(); }
 
 function decodeText(buf) {
   const b = new Uint8Array(buf.slice(0, 2));
@@ -650,6 +742,19 @@ async function pickPR(files) {
   manualMsg.pr = errors.join(" ");
   applyManual(); drawSettings();
 }
+async function pickBisa(file) {
+  manualMsg.bisa = "";
+  try {
+    if (!/\.(xlsx|xls)$/i.test(file.name)) throw new Error("Upload the BISA workbook as an Excel file (.xlsx or .xls).");
+    const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+    const data = buildBisaData(workbook);
+    BISA_DATA = data;
+    bisaFilters = { poStatus: [], paymentSite: [], stockSite: [] };
+    manual.bisa = { name: file.name };
+  } catch (e) { manualMsg.bisa = e.message; }
+  if (tab === "bisa") render();
+  drawSettings();
+}
 function drawSettings() {
   const seg = `<div class="seg" role="group" aria-label="Data source">${[["api", "Read from API"], ["manual", "Manual upload"]].map(([m, l]) => `<button type="button" data-mode="${m}" class="${dataMode === m ? "on" : ""}" aria-pressed="${dataMode === m}">${l}</button>`).join("")}</div>`;
   let body = `<div class="set-row"><b>Data source</b>${seg}</div>`;
@@ -667,6 +772,11 @@ function drawSettings() {
         : `<div class="sub" style="margin-top:6px">No file yet. One file for every country, or one file per country (CO_PurchaseReqSummary.PurchReq).</div>`}
       <div class="up-err" role="alert">${esc(manualMsg.pr)}</div>
       <div class="note">"Detect country" reads the country code column of the report, or else the linked purchase order. Choose a country only for a file that has neither.</div></div>`;
+    body += `<div class="up"><div class="up-head"><b>BISA dashboard</b><button type="button" class="btn small" id="bisaPick">${manual.bisa ? "Replace workbook" : "Choose workbook"}</button></div>
+      ${manual.bisa && BISA_DATA ? `<div class="up-file"><span class="name">${esc(manual.bisa.name)}</span><span>${fmtInt(new Set(BISA_DATA.pos.map((r) => r.po)).size)} POs · ${fmtInt(BISA_DATA.payments.length)} payments · ${fmtInt(BISA_DATA.stock.length)} stock records</span><button type="button" class="btn small" id="bisaRemove">Remove</button></div>`
+        : `<div class="sub" style="margin-top:6px">Upload BISA_PO.xlsx. The workbook must contain PO, Payment, and Stock sheets.</div>`}
+      <div class="up-err" role="alert">${esc(manualMsg.bisa)}</div>
+      <div class="note">The BISA dashboard uses only this workbook. It is processed locally, is not sent to the procurement API, and must be uploaded again after the page is reloaded.</div></div>`;
   }
   $("settingsBody").innerHTML = body;
 }
@@ -814,9 +924,9 @@ function kpi(label, value, note, color, detail) {
   return `<button class="kpi ${color || ""}" data-detail="${i}" ${detail ? "" : 'style="cursor:default"'}><span>${esc(label)}</span><b>${esc(value)}</b><small>${esc(note || "")}</small></button>`;
 }
 function multiFilter(key, label, options, selection, prefix = "") {
-  const filterAttr = prefix ? "data-prfilter" : "data-filter";
-  const optionAttr = prefix ? "data-prfilter-option" : "data-filter-option";
-  const allAttr = prefix ? "data-prfilter-all" : "data-filter-all";
+  const filterAttr = prefix === "pr" ? "data-prfilter" : prefix ? "data-bisafilter" : "data-filter";
+  const optionAttr = prefix === "pr" ? "data-prfilter-option" : prefix ? "data-bisafilter-option" : "data-filter-option";
+  const allAttr = prefix === "pr" ? "data-prfilter-all" : prefix ? "data-bisafilter-all" : "data-filter-all";
   const summary = selection.length === 0 ? "All" : selection.length === 1 ? selection[0] : `${selection.length} selected`;
   return `<div class="multi-filter"><span>${esc(label)}</span><details><summary aria-label="${esc(label)}: ${esc(summary)}">${esc(summary)}</summary><div class="multi-options">
     <label><input type="checkbox" ${filterAttr}="${key}" ${allAttr}="${key}" ${selection.length === 0 ? "checked" : ""}>All</label>
@@ -1243,32 +1353,203 @@ function suppliersPage() {
   </div>`;
 }
 
+function bisaPoGroups(rows) {
+  const grouped = new Map();
+  rows.forEach((row) => {
+    let group = grouped.get(row.po);
+    if (!group) {
+      group = { po: row.po, date: row.date, description: row.description, pr: row.pr, name: row.name, buyer: row.buyer, category: row.category, status: "", approval: row.approval, statusValues: [], currency: row.currency, amount: 0, amountCount: 0, amountUsd: 0, usdCount: 0, lines: [] };
+      grouped.set(row.po, group);
+    }
+    if (!group.date || (row.date && row.date < group.date)) group.date = row.date;
+    if (!group.description && row.description) group.description = row.description;
+    if (!group.pr && row.pr) group.pr = row.pr;
+    if (!group.name && row.name) group.name = row.name;
+    if (!group.buyer && row.buyer) group.buyer = row.buyer;
+    if (!group.category && row.category) group.category = row.category;
+    if (row.status && !group.statusValues.includes(row.status)) group.statusValues.push(row.status);
+    group.status = group.statusValues.length > 1 ? "Multiple statuses" : group.statusValues[0] || "";
+    if (!group.approval && row.approval) group.approval = row.approval;
+    if (row.currency && group.currency !== row.currency) group.currency = group.currency ? "Multiple" : row.currency;
+    if (row.amount != null) { group.amount += row.amount; group.amountCount++; }
+    if (row.amountUsd != null) { group.amountUsd += row.amountUsd; group.usdCount++; }
+    group.lines.push(row);
+  });
+  return [...grouped.values()];
+}
+function bisaStatusLabel(value) {
+  const status = textValue(value);
+  if (!status) return "Not recorded";
+  const normalized = status.toLowerCase().replace(/\s+/g, " ");
+  const aliases = { close: "Closed", closed: "Closed", paid: "Paid", open: "Open", "pending payment": "Pending payment", "partially invoiced": "Partially invoiced", "not invoiced": "Not invoiced", disputed: "Disputed" };
+  return aliases[normalized] || status;
+}
+function bisaStockBalance(row) {
+  if (row.closing == null) return "Balance not recorded";
+  if (row.closing < 0) return "Negative balance";
+  if (row.closing === 0) return "Zero balance";
+  return "Positive balance";
+}
+const bisaDateCell = (value) => value ? showDate(value) : "–";
+const bisaAmountCell = (value, currency) => value == null ? "–" : `${Number(value).toLocaleString("en-US", { maximumFractionDigits: 2 })}${currency ? " " + esc(currency) : ""}`;
+const BISA_PO_COLS = [
+  { label: "PO number", get: (r) => r.po }, { label: "Created", get: (r) => r.date, html: (r) => bisaDateCell(r.date) },
+  { label: "Orderer", get: (r) => r.orderer }, { label: "Name", get: (r) => r.name }, { label: "Buyer", get: (r) => r.buyer },
+  { label: "Description", get: (r) => r.description, cls: "wrap" }, { label: "PR number", get: (r) => r.pr },
+  { label: "Status", get: (r) => r.status }, { label: "Approval status", get: (r) => r.approval },
+  { label: "PO currency", get: (r) => r.currency || "Currency not provided" },
+  { label: "PO amount", num: true, get: (r) => r.amount, html: (r) => bisaAmountCell(r.amount, r.currency || "Currency not provided") },
+  { label: "Invoice amount", num: true, get: (r) => r.amountInvoice, html: (r) => bisaAmountCell(r.amountInvoice, r.currency || "Currency not provided") },
+  { label: "Amount in USD", num: true, get: (r) => r.amountUsd, html: (r) => bisaAmountCell(r.amountUsd, "USD") },
+  { label: "USD marker", get: (r) => r.usdMarker },
+  { label: "Requested delivery", get: (r) => r.delivery, html: (r) => bisaDateCell(r.delivery) },
+  { label: "Submitted", get: (r) => r.submitted, html: (r) => bisaDateCell(r.submitted) },
+  { label: "Last delivery", get: (r) => r.lastDelivery, html: (r) => bisaDateCell(r.lastDelivery) },
+  { label: "Last invoice", get: (r) => r.lastInvoice, html: (r) => bisaDateCell(r.lastInvoice) },
+  { label: "Qty", num: true, get: (r) => r.qty }, { label: "Unit", get: (r) => r.unit },
+  { label: "Delivered", num: true, get: (r) => r.delivered }, { label: "Delivery remaining", num: true, get: (r) => r.deliveryRem },
+  { label: "Invoice remaining", num: true, get: (r) => r.invoiceRem }, { label: "Category", get: (r) => r.category },
+  { label: "Category code", get: (r) => r.categoryCode }, { label: "Project ID", get: (r) => r.project },
+  { label: "Asset ID", get: (r) => r.asset }, { label: "CAPEX code", get: (r) => r.capex }, { label: "Voucher", get: (r) => r.voucher }
+];
+const BISA_PAYMENT_COLS = [
+  { label: "Site", get: (r) => r.site }, { label: "Item", get: (r) => r.item, cls: "wrap" },
+  { label: "Party name", get: (r) => r.party }, { label: "Invoice no.", get: (r) => r.invoice },
+  { label: "Invoice date", get: (r) => r.invoiceDate, html: (r) => bisaDateCell(r.invoiceDate) },
+  { label: "Payment amount (as entered)", num: true, get: (r) => r.amount, html: (r) => esc(r.amountRaw || "–") },
+  { label: "Processing / approval", get: (r) => r.processing, cls: "wrap" },
+  { label: "Shared with finance", get: (r) => r.finance, cls: "wrap" },
+  { label: "Advance", get: (r) => r.advance }, { label: "Final payment", get: (r) => r.finalPayment },
+  { label: "Amount paid (as entered)", num: true, get: (r) => r.amountPaid, html: (r) => esc(r.amountPaidRaw || "–") },
+  { label: "Remarks", get: (r) => r.remarks, cls: "wrap" },
+  { label: "Finance remarks", get: (r) => r.remarksFinance, cls: "wrap" }
+];
+const BISA_STOCK_COLS = [
+  { label: "Station / warehouse", get: (r) => r.site }, { label: "Item code", get: (r) => r.code },
+  { label: "Item description", get: (r) => r.item, cls: "wrap" }, { label: "Unit", get: (r) => r.unit },
+  { label: "Opening stock", num: true, get: (r) => r.opening }, { label: "Receipts", num: true, get: (r) => r.receipts },
+  { label: "Issues / consumption", num: true, get: (r) => r.issues },
+  { label: "Closing physical stock", num: true, get: (r) => r.closing },
+  { label: "Expiry date", get: (r) => r.expiry, html: (r) => bisaDateCell(r.expiry) },
+  { label: "Stock status", get: (r) => r.status }
+];
+function bisaPage() {
+  if (!BISA_DATA) return `<div class="loader"><div style="max-width:560px;text-align:center">Open Settings, switch to Manual upload, then choose BISA_PO.xlsx. The workbook must include the PO, Payment, and Stock sheets.</div><button class="btn primary" id="openSettingsBtn">Open settings</button></div>`;
+  const { pos, payments, stock } = BISA_DATA;
+  const allGroups = bisaPoGroups(pos);
+  const groups = allGroups.filter((group) => matchesFilter(bisaFilters.poStatus, group.status || "Not recorded"));
+  const visiblePOs = groups.flatMap((group) => group.lines);
+  const visiblePayments = payments.filter((row) => matchesFilter(bisaFilters.paymentSite, row.site || "Not set"));
+  const visibleStock = stock.filter((row) => matchesFilter(bisaFilters.stockSite, row.site || "Not set"));
+  const explicitUsd = visiblePOs.filter((row) => row.amountUsd != null);
+  const paidRows = visiblePayments.filter((row) => row.amountPaid != null);
+  const datedPayments = visiblePayments.filter((row) => row.invoiceDate);
+  const outOfStock = visibleStock.filter((row) => /stock[\s-]*out/i.test(row.status) || row.closing === 0);
+  const negativeStock = visibleStock.filter((row) => row.closing != null && row.closing < 0);
+  const expired = visibleStock.filter((row) => row.expiry && row.expiry < TODAY);
+  const expiring = visibleStock.filter((row) => row.expiry && row.expiry >= TODAY && row.expiry <= addDays(TODAY, 90));
+  const missingPoDates = groups.filter((group) => !group.date);
+  const currencyMissing = visiblePOs.filter((row) => row.amount != null && !row.currency);
+  const missingUnits = visibleStock.filter((row) => !row.unit);
+  const poStatus = tally(groups, (group) => bisaStatusLabel(group.status));
+  const datedGroups = groups.filter((group) => group.date);
+  const months = uniq(datedGroups, (group) => group.date.slice(0, 7)).sort();
+  const monthlyCounts = months.map((month) => [month, datedGroups.filter((group) => group.date.startsWith(month)).length]);
+  const monthlyUsd = tally(datedGroups.filter((group) => group.usdCount), (group) => group.date.slice(0, 7), (group) => group.amountUsd).sort((a, b) => a[0].localeCompare(b[0]));
+  const paymentsBySite = tally(visiblePayments, (row) => row.site || "Site not recorded");
+  const paymentAmountCoverage = [["Amount paid recorded", paidRows.length], ["No amount paid recorded", visiblePayments.length - paidRows.length]];
+  const stockBySite = tally(visibleStock, (row) => row.site || "Site not recorded");
+  const stockBalance = tally(visibleStock, bisaStockBalance);
+  const stockExpiry = tally(visibleStock, (row) => !row.expiry ? "Expiry not recorded" : row.expiry < TODAY ? "Expired" : row.expiry <= addDays(TODAY, 90) ? "Expires within 90 days" : "Later than 90 days");
+  const stockByUnit = tally(visibleStock.filter((row) => row.closing != null && row.unit), (row) => row.unit, (row) => row.closing);
+  const stockRecordsByUnit = tally(visibleStock, (row) => row.unit || "Unit not recorded");
+  const poCols = [
+    { label: "PO number", get: (r) => r.po }, { label: "Created", get: (r) => r.date, html: (r) => bisaDateCell(r.date) },
+    { label: "Name", get: (r) => r.name }, { label: "Buyer", get: (r) => r.buyer },
+    { label: "Description", get: (r) => r.description, cls: "wrap" }, { label: "PR number", get: (r) => r.pr },
+    { label: "Status", get: (r) => r.status || "Not recorded" },
+    { label: "Lines", num: true, get: (r) => r.lines.length },
+    { label: "PO currency", get: (r) => r.currency || "Currency not provided" },
+    { label: "PO amount", num: true, get: (r) => r.amountCount ? r.amount : null, html: (r) => r.amountCount ? bisaAmountCell(r.amount, r.currency || "Currency not provided") : "–" },
+    { label: "Amount in USD", num: true, get: (r) => r.usdCount ? r.amountUsd : null, html: (r) => r.usdCount ? bisaAmountCell(r.amountUsd, "USD") : "–" },
+    { label: "Category", get: (r) => r.category }
+  ];
+  const poDetail = (group) => openRowsDetail({ title: `BISA PO ${group.po}`, rows: group.lines, cols: BISA_PO_COLS, file: fileName("BISA PO " + group.po) });
+  const poGroupDetail = { title: "BISA purchase orders", rows: groups, cols: poCols, onRow: poDetail, file: "bisa-purchase-orders.csv" };
+  const paymentDetail = { title: "BISA payment records", rows: visiblePayments, cols: BISA_PAYMENT_COLS, file: "bisa-payment-records.csv" };
+  const stockDetail = { title: "BISA stock records", rows: visibleStock, cols: BISA_STOCK_COLS, file: "bisa-stock-records.csv" };
+  const paidDetail = { title: "BISA payment records with an amount paid recorded", rows: paidRows, cols: BISA_PAYMENT_COLS, file: "bisa-recorded-payments.csv" };
+  const datedPaymentDetail = { title: "BISA payment records with an invoice date", rows: datedPayments, cols: BISA_PAYMENT_COLS, file: "bisa-dated-payment-records.csv" };
+  const currencyMissingDetail = { title: "BISA PO amounts without a source currency", rows: currencyMissing, cols: BISA_PO_COLS, file: "bisa-po-amounts-without-currency.csv" };
+  const missingUnitDetail = { title: "BISA stock records without a unit", rows: missingUnits, cols: BISA_STOCK_COLS, file: "bisa-stock-without-unit.csv" };
+  const expiredDetail = { title: "BISA stock with a past expiry date", rows: expired, cols: BISA_STOCK_COLS, file: "bisa-expired-stock.csv" };
+  const expiringDetail = { title: "BISA stock expiring in the next 90 days", rows: expiring, cols: BISA_STOCK_COLS, file: "bisa-stock-expiring.csv" };
+  const missingDateDetail = { title: "BISA purchase orders without a valid creation date", rows: missingPoDates, cols: poCols, file: "bisa-pos-without-created-date.csv" };
+  const filterBar = `<div class="filters" style="margin-top:0">${multiFilter("poStatus", "PO status", uniq(allGroups, (group) => group.status || "Not recorded"), bisaFilters.poStatus, "bisa")}
+    ${multiFilter("paymentSite", "Payment site", uniq(payments, (row) => row.site || "Not set"), bisaFilters.paymentSite, "bisa")}
+    ${multiFilter("stockSite", "Stock station", uniq(stock, (row) => row.site || "Not set"), bisaFilters.stockSite, "bisa")}
+    <button class="btn small" id="clearBisaFilters">Clear BISA filters</button></div>`;
+  return `${filterBar}<div class="kpis">
+    ${kpi("Purchase orders", fmtInt(groups.length), `${fmtInt(visiblePOs.length)} PO rows · counted by unique PO number`, "", poGroupDetail)}
+    ${kpi("PO value reported in USD", bisaAmountCell(sum(explicitUsd, (row) => row.amountUsd), "USD"), `${fmtInt(explicitUsd.length)} of ${fmtInt(visiblePOs.length)} rows have a numeric Amount in USD`, "navy", { title: "PO rows with an explicit Amount in USD", rows: explicitUsd, cols: BISA_PO_COLS, file: "bisa-po-usd-values.csv" })}
+    ${kpi("PO amounts missing currency", fmtInt(currencyMissing.length), "Source currency is blank; no currency is inferred from the USD marker", "orange", { title: "BISA PO amounts without a source currency", rows: currencyMissing, cols: BISA_PO_COLS, file: "bisa-po-amounts-without-currency.csv" })}
+    ${kpi("Payment records", fmtInt(visiblePayments.length), "From the Payment sheet", "", paymentDetail)}
+    ${kpi("Payments with amount paid recorded", fmtInt(paidRows.length), "No payment totals are combined across unknown currencies", "green", paidDetail)}
+    ${kpi("Payments with invoice date", fmtInt(datedPayments.length), "From the Payment sheet", "", datedPaymentDetail)}
+    ${kpi("Stock records", fmtInt(visibleStock.length), `${fmtInt(outOfStock.length)} at zero / marked stock-out`, "", stockDetail)}
+    ${kpi("Stock records missing unit", fmtInt(missingUnits.length), "Unit is not provided in the source row", missingUnits.length ? "orange" : "", missingUnitDetail)}
+    ${kpi("Expired stock", fmtInt(expired.length), "Expiry dates before today", expired.length ? "red" : "", expiredDetail)}
+    ${kpi("Stock expiring soon", fmtInt(expiring.length), "Expiry dates within the next 90 days", expiring.length ? "orange" : "", expiringDetail)}
+    ${missingPoDates.length ? kpi("POs missing created date", fmtInt(missingPoDates.length), "Zero-like Excel dates are treated as missing", "orange", missingDateDetail) : ""}
+    ${negativeStock.length ? kpi("Negative stock", fmtInt(negativeStock.length), "Closing stock below zero; please review", "red", { title: "BISA negative stock records", rows: negativeStock, cols: BISA_STOCK_COLS, file: "bisa-negative-stock.csv" }) : ""}
+  </div>
+  <div class="grid">
+    ${panel("PO status mix", "Counts by Status. The chart merges case variants and close/closed; the registers retain the source text.", chart(Object.assign(donut(poStatus, PALETTE), { aria: "BISA purchase orders by normalized status" })))}
+    ${panel("PO status counts", "All recorded status groups, including the workbook's non-standard values.", chart(vbar(poStatus, PALETTE, "BISA purchase order status counts")))}
+    ${panel("Purchase orders by month", "Unique POs grouped by valid Date Created; zero-like Excel dates are excluded.", chart(vbar(monthlyCounts, "#0e7d8d", "BISA purchase orders by month")))}
+    ${panel("Reported USD value by month", "Only values present in the Amount in USD column are included.", chart(vbar(monthlyUsd, PALETTE, "BISA reported USD value by month", true)))}
+    ${panel("Payment records by site", "Record counts from the Payment sheet; no PO link or currency is inferred.", chart(Object.assign(pie(paymentsBySite, PALETTE), { aria: "BISA payment records by site" })))}
+    ${panel("Amount paid data coverage", "Records are counted only; the workbook does not establish a consistent currency for totals.", chart(Object.assign(donut(paymentAmountCoverage, ["#16846b", "#bac6cf"]), { aria: "BISA payment records with and without Amount Paid" })))}
+    ${panel("Stock records by station", "Record counts from the Stock sheet.", chart(Object.assign(pie(stockBySite, PALETTE), { aria: "BISA stock records by station" })))}
+    ${panel("Stock records by unit", "Record counts include rows with no source unit, shown separately.", chart(Object.assign(pie(stockRecordsByUnit, PALETTE), { aria: "BISA stock records by unit" })))}
+    ${panel("Closing stock balance", "Record counts by the numeric closing balance; units are not combined.", chart(Object.assign(donut(stockBalance, PALETTE), { aria: "BISA stock balance categories" })))}
+    ${panel("Stock expiry profile", "Expiry dates grouped relative to today; missing dates remain visible.", chart(Object.assign(donut(stockExpiry, PALETTE), { aria: "BISA stock expiry profile" })))}
+    ${panel("Closing stock by unit", "Sums include only rows with a recorded unit; quantities with different or missing units are never combined.", chart(vbar(stockByUnit, PALETTE, "BISA closing stock by unit")))}
+    ${panel("Purchase order register", "Click a row to inspect the workbook rows for that PO.", tableBlock("bisa-pos", groups.slice().sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))), poCols, { onRow: poDetail, per: 15, file: "bisa-purchase-orders.csv" }), "wide")}
+    ${panel("Payment register", "Amounts and payment stages are shown as entered; no currency conversion is assumed.", tableBlock("bisa-payments", visiblePayments, BISA_PAYMENT_COLS, { per: 15, file: "bisa-payment-records.csv" }), "wide")}
+    ${panel("Stock register", "Closing balances and expiry dates from the Stock sheet.", tableBlock("bisa-stock", visibleStock, BISA_STOCK_COLS, { per: 15, file: "bisa-stock-records.csv" }), "wide")}
+  </div>
+  <p class="note">BISA figures use only the uploaded PO, Payment and Stock sheets. The separate USD marker is shown for reference, but only numeric values in Amount in USD are counted as USD. Blank source currencies, stock units and dates are not guessed. Payment records are not linked to POs or totaled because the sheet provides no reliable PO key or consistent currency field.</p>`;
+}
+
 /* ============================== Render and events ============================== */
 const TITLES = {
   overview: ["Procurement Overview", "Purchase orders, value, stage and items needing attention"], orders: ["Purchase Orders", "Every PO line from D365: search, sort, export"],
   delivery: ["Delivery & Invoicing", "Late deliveries, what is due next and how fast orders are invoiced"],
   reqs: ["Requisitions", "Purchase requisition status, ageing and conversion to PO"], plan: ["Procurement Plan", "Plan against ICC with a stage timeline and deadline colours"],
   projects: ["Projects & ICC", "Spend, invoicing and open orders by project and cost centre"],
-  periods: ["Yearly & Quarterly", "Compare procurement by year or by quarter"], suppliers: ["Suppliers & Categories", "Vendor concentration, categories and officer workload"]
+  periods: ["Yearly & Quarterly", "Compare procurement by year or by quarter"], suppliers: ["Suppliers & Categories", "Vendor concentration, categories and officer workload"],
+  bisa: ["BISA", "Purchase orders, payment records and stock from the uploaded BISA workbook"]
 };
 function render() {
   details = []; pendingCharts = [];
   const overdue = PLAN.length ? evaluatePlan().filter((p) => p.status === "Overdue").length : 0;
   $("nav").innerHTML = TABS.map(([id, name, ic]) => `<button data-tab="${id}" class="${tab === id ? "active" : ""}" ${tab === id ? 'aria-current="page"' : ""}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[ic]}</svg><span>${name}</span>${id === "plan" && overdue ? `<span class="count" title="Overdue plan items">${overdue}</span>` : ""}</button>`).join("");
   $("pageTitle").textContent = TITLES[tab][0]; $("pageSub").textContent = TITLES[tab][1];
-  $("sideFoot").innerHTML = `Data: ${dataMode === "manual" ? "uploaded D365 report files" : "D365 SSRS reports"}<br>Today: ${showDate(TODAY)}`;
+  const dataLabel = tab === "bisa" ? (manual.bisa ? `BISA workbook: ${esc(manual.bisa.name)}` : "BISA workbook not uploaded") : dataMode === "manual" ? "uploaded D365 report files" : "D365 SSRS reports";
+  $("sideFoot").innerHTML = `Data: ${dataLabel}<br>Today: ${showDate(TODAY)}`;
   const showFilters = true;
-  $("filters").innerHTML = showFilters ? filterBar(tab === "reqs" ? ["country"] : tab === "plan" ? ["country", "project"] : null) : "";
+  $("filters").innerHTML = showFilters && tab !== "bisa" ? filterBar(tab === "reqs" ? ["country"] : tab === "plan" ? ["country", "project"] : null) : "";
   const prevTables = tables; tables = {};
   Object.keys(prevTables).forEach((k) => { if (k !== "detail") tables[k] = { sort: prevTables[k].sort, dir: prevTables[k].dir, page: prevTables[k].page, q: prevTables[k].q }; });
-  $("content").innerHTML = { overview, orders: ordersPage, delivery: deliveryPage, reqs: reqsPage, plan: planPage, projects: projectsPage, periods: periodsPage, suppliers: suppliersPage }[tab]();
+  $("content").innerHTML = { overview, orders: ordersPage, delivery: deliveryPage, reqs: reqsPage, plan: planPage, projects: projectsPage, periods: periodsPage, suppliers: suppliersPage, bisa: bisaPage }[tab]();
   Object.keys(tables).forEach((id) => { if (tables[id].rows) drawTable(id); else delete tables[id]; });
   mountCharts();
 }
 function go(t) { if (!TITLES[t]) t = "overview"; tab = t; if (location.hash.slice(1) !== t) history.replaceState(null, "", "#" + t); tables = {}; render(); window.scrollTo(0, 0); }
 
 document.addEventListener("click", (e) => {
-  const el = e.target.closest("[data-tab],[data-detail],[data-tsort],[data-tpage],[data-trow],[data-texport],[data-period],#clearFilters,#loadPrBtn,#planUpload,#planTemplate,#planClear,#planSample,#retryBtn,#rawCsvBtn,[data-mode],[data-prremove],#settingsBtn,#uploadBtn,#openSettingsBtn,#signInSettings,#settingsClose,#poPick,#prPick,#poRemove");
+  const el = e.target.closest("[data-tab],[data-detail],[data-tsort],[data-tpage],[data-trow],[data-texport],[data-period],#clearFilters,#clearBisaFilters,#loadPrBtn,#planUpload,#planTemplate,#planClear,#planSample,#retryBtn,#rawCsvBtn,[data-mode],[data-prremove],#settingsBtn,#uploadBtn,#openSettingsBtn,#signInSettings,#settingsClose,#poPick,#prPick,#poRemove,#bisaPick,#bisaRemove");
   if (!el) return;
   if (el.dataset.mode) return setMode(el.dataset.mode);
   if (el.dataset.prremove !== undefined) { manual.pr.splice(+el.dataset.prremove, 1); manualMsg.pr = ""; applyManual(); return drawSettings(); }
@@ -1278,6 +1559,8 @@ document.addEventListener("click", (e) => {
   if (el.id === "poPick") return $("poInput").click();
   if (el.id === "prPick") return $("prInput").click();
   if (el.id === "poRemove") { manual.po = null; manualMsg.po = ""; applyManual(); return drawSettings(); }
+  if (el.id === "bisaPick") return $("bisaInput").click();
+  if (el.id === "bisaRemove") { manual.bisa = null; BISA_DATA = null; bisaFilters = { poStatus: [], paymentSite: [], stockSite: [] }; manualMsg.bisa = ""; render(); return drawSettings(); }
   if (el.dataset.tab) return go(el.dataset.tab);
   if (el.dataset.detail !== undefined) { const d = details[+el.dataset.detail]; if (d) openRowsDetail(d); return; }
   if (el.dataset.tsort) { const [id, i] = el.dataset.tsort.split(":"), t = tables[id]; if (t.sort === +i) t.dir = -t.dir; else { t.sort = +i; t.dir = 1; } t.page = 1; return drawTable(id); }
@@ -1285,6 +1568,7 @@ document.addEventListener("click", (e) => {
   if (el.dataset.trow) { const [id, i] = el.dataset.trow.split(":"), t = tables[id]; if (t.onRow) t.onRow(t.visible[+i]); return; }
   if (el.dataset.texport) { const t = tables[el.dataset.texport]; return exportCsv(t.file, tableRows(t), t.cols); }
   if (el.dataset.period) { periodMode = el.dataset.period; return render(); }
+  if (el.id === "clearBisaFilters") { bisaFilters = { poStatus: [], paymentSite: [], stockSite: [] }; return render(); }
   if (el.id === "clearFilters") { Object.keys(filters).forEach((k) => (filters[k] = [])); Object.keys(prFilters).forEach((k) => (prFilters[k] = [])); return render(); }
   if (el.id === "loadPrBtn") return loadPR();
   if (el.id === "retryBtn") return loadFromApi();
@@ -1313,12 +1597,20 @@ document.addEventListener("change", (e) => {
     if (tables.reqs) tables.reqs.page = 1;
     render();
   }
+  if (e.target.dataset.bisafilter !== undefined) {
+    const key = e.target.dataset.bisafilter;
+    const values = bisaFilters[key];
+    bisaFilters[key] = e.target.dataset.bisafilterAll !== undefined ? [] : e.target.checked ? [...new Set(values.concat(e.target.dataset.bisafilterOption))] : values.filter((v) => v !== e.target.dataset.bisafilterOption);
+    Object.values(tables).forEach((table) => { table.page = 1; });
+    render();
+  }
 });
 document.addEventListener("input", (e) => { const id = e.target.dataset.tsearch; if (id) { tables[id].q = e.target.value; tables[id].page = 1; drawTable(id); } });
 $("loadBtn").onclick = loadFromApi;
 $("planInput").onchange = (e) => { const f = e.target.files[0]; if (f) uploadPlan(f); e.target.value = ""; };
 $("poInput").onchange = (e) => { const f = e.target.files[0]; if (f) pickPO(f); e.target.value = ""; };
 $("prInput").onchange = (e) => { const fs = [...e.target.files]; if (fs.length) pickPR(fs); e.target.value = ""; };
+$("bisaInput").onchange = (e) => { const f = e.target.files[0]; if (f) pickBisa(f); e.target.value = ""; };
 $("detailClose").onclick = () => $("detailDialog").close();
 $("detailExport").onclick = () => currentDetail && currentDetail();
 window.addEventListener("hashchange", () => { const t = location.hash.slice(1); if (t !== tab && TITLES[t]) go(t); });
